@@ -2,10 +2,13 @@
 import torch
 
 from tensordiff import (
+    ElemDiff,
+    Row,
     Tolerance,
     compare,
     compare_tensor,
     dump,
+    element_diffs,
     load_dump,
 )
 
@@ -60,7 +63,9 @@ def test_diverging_tensor_fails_with_reasons(tmp_path):
     assert row.status == "FAIL"
     assert "cos" in row.note
     assert len(row.worst) == 5
-    assert all(x != y for _, x, y in row.worst)
+    assert all(e.a != e.b for e in row.worst)
+    assert all(row.worst[i].abs_diff >= row.worst[i + 1].abs_diff
+               for i in range(len(row.worst) - 1))
 
 
 def test_bf16_widened_on_load_compares_exactly(tmp_path):
@@ -177,3 +182,45 @@ def test_dump_counting_is_per_path(tmp_path):
     dump(torch.zeros(1), tmp_path / "b.pt")
     assert dump(torch.ones(1), tmp_path / "a.pt").name == "a.0001.pt"
     assert (tmp_path / "b.pt").exists()
+
+
+def test_element_diffs_orders_and_flags():
+    a = torch.zeros(4)
+    b = torch.tensor([0.0, 0.005, 0.5, 5.0])  # |a-b|: 0, 5e-3, 0.5, 5
+    tol = Tolerance(atol=1e-2, rtol=1e-2)
+    rows = element_diffs(a, b, tol, n=3)
+    # worst |a-b| first, capped at n
+    assert [e.pos[0] for e in rows] == [3, 2, 1]
+    assert rows[0].abs_diff == 5.0
+    # only the two elements outside atol+rtol*|b| are flagged
+    assert [e.out_of_tol for e in rows] == [True, True, False]
+    assert rows[0].rel_diff == 1.0  # 5 / max(|b|, eps)
+    assert isinstance(rows[0], ElemDiff)
+
+    # n above numel is fine; scalars give a 0-d position
+    assert len(element_diffs(a, b, tol, n=100)) == 4
+    one = element_diffs(torch.tensor(1.0), torch.tensor(2.0), tol)
+    assert one[0].pos == () and one[0].out_of_tol
+
+    try:
+        element_diffs(torch.zeros(2), torch.zeros(3), tol)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError on shape mismatch")
+
+
+def test_print_table_marks_out_of_tol_elements(capsys):
+    from tensordiff.cli import print_table
+
+    row = Row(name="x", status="FAIL", shape="[2]",
+              note="rel_l2 1e+00 > 1e-02")
+    elems = [ElemDiff(pos=(0,), a=0.0, b=1.0, abs_diff=1.0, rel_diff=1.0,
+                      out_of_tol=True),
+             ElemDiff(pos=(1,), a=0.0, b=0.001, abs_diff=0.001,
+                      rel_diff=1.0, out_of_tol=False)]
+    print_table([row], {"x": elems})
+    out = capsys.readouterr().out
+    assert "index" in out and "|a-b|" in out
+    assert out.count("<<< out of tol") == 1
+    assert "\033[" not in out  # no ANSI when stdout is not a tty

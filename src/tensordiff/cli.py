@@ -8,11 +8,14 @@ import sys
 from pathlib import Path
 
 from tensordiff.compare import (
+    STATUS_FAIL,
     STATUS_PASS,
+    ElemDiff,
     Row,
     Tolerance,
     align_dumps,
     compare_tensor,
+    element_diffs,
     fmt,
     load_dump,
     natural_key,
@@ -20,16 +23,20 @@ from tensordiff.compare import (
 )
 
 
-def print_table(rows: list[Row], top: int, by_name: bool) -> None:
-    name_w = min(max((len(r.name) for r in rows), default=4), 44)
+def print_table(
+    shown: list[Row],
+    elements: dict[str, list[ElemDiff]] | None = None,
+) -> None:
+    name_w = min(max((len(r.name) for r in shown), default=4), 44)
     header = (
         f"{'tensor':<{name_w}}  {'shape':<16}  {'cos':>8}  {'rel_l2':>9}  "
         f"{'max_abs':>9}  {'max_rel':>9}  {'pass%':>7}  {'snr_dB':>7}  status"
     )
     print(header)
     print("-" * len(header))
-    key_func = natural_key if by_name else (lambda r: r.sort_key)
-    shown = sorted(rows, key=key_func)[:top] if top else sorted(rows, key=key_func)
+    # highlight out-of-tolerance elements only on a real terminal
+    red = "\033[31m" if sys.stdout.isatty() else ""
+    reset = "\033[0m" if red else ""
     for r in shown:
         name = r.name if len(r.name) <= name_w else "..." + r.name[-(name_w - 3):]
         print(
@@ -41,9 +48,19 @@ def print_table(rows: list[Row], top: int, by_name: bool) -> None:
         )
         if r.note:
             print(f"{'':<{name_w}}  -> {r.note}")
-        for pos, x, y in r.worst:
-            print(f"{'':<{name_w}}     @{pos}: a={x:.6g} b={y:.6g}")
-    if not rows:
+        for e in r.worst:
+            print(f"{'':<{name_w}}     @{e.pos}: a={e.a:.6g} b={e.b:.6g}")
+        elems = (elements or {}).get(r.name)
+        if elems:
+            print(f"{'':<{name_w}}    {'index':<18}  {'a':>12}  {'b':>12}  "
+                  f"{'|a-b|':>12}  {'rel_err':>10}")
+            for e in elems:
+                mark = "  <<< out of tol" if e.out_of_tol else ""
+                line = (f"{'':<{name_w}}    {str(e.pos):<18}  {e.a:>12.6g}  "
+                        f"{e.b:>12.6g}  {e.abs_diff:>12.6g}  "
+                        f"{e.rel_diff:>10.3g}{mark}")
+                print(red + line + reset if e.out_of_tol else line)
+    if not shown:
         print("(no tensors matched)")
 
 
@@ -114,6 +131,9 @@ def parse_args() -> argparse.Namespace:
                         "repeatable, applied in order")
     p.add_argument("--top", type=int, default=30,
                    help="rows to show, worst first (0 = all, default 30)")
+    p.add_argument("--elements", type=int, default=0,
+                   help="per-element a/b table under each FAILing tensor, "
+                        "worst N elements each (default 0 = off)")
     p.add_argument("--sort", choices=["metric", "name"], default="metric",
                    help="row order (default metric, worst first)")
     p.add_argument("--report", type=Path, default=None,
@@ -166,7 +186,19 @@ def main() -> int:
     print(f"A: {args.dump_a} ({len(a_all)} tensors)")
     print(f"B: {args.dump_b} ({len(b_all)} tensors)")
     print()
-    print_table(rows, args.top, args.sort == "name")
+    key_func = natural_key if args.sort == "name" else (lambda r: r.sort_key)
+    shown = sorted(rows, key=key_func)
+    if args.top:
+        shown = shown[: args.top]
+    elements = None
+    if args.elements:
+        elements = {
+            r.name: element_diffs(a_all[r.name], b_all[r.name], tol,
+                                  args.elements)
+            for r in shown
+            if r.status == STATUS_FAIL
+        }
+    print_table(shown, elements)
 
     n_pass = sum(r.status == STATUS_PASS for r in rows)
     print()

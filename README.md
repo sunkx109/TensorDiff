@@ -69,6 +69,19 @@ layer0/o     [2, 8]             1.00000  0.000e+00  0.000e+00  0.000e+00  100.00
 OVERALL: FAIL
 ```
 
+`--elements 4` 会在每个 FAIL 张量下面给出逐元素对照表，两侧取值直接对上，
+超容差的行打 `<<<`（真终端下红色高亮）：
+
+```text
+layer11/ffn  [2, 8]            -0.17114  1.260e+00  3.805e+00  2.067e+01    0.000     -2.0  FAIL
+             -> cos -0.17114 < 0.999; rel_l2 1.260e+00 > 1.000e-02; pass_ratio 0.000000 < 0.99
+               index                          a             b         |a-b|     rel_err
+               (0, 7)                   1.68062       -2.1248       3.80542        1.79  <<< out of tol
+               (1, 3)                   1.33474      -1.85475       3.18948        1.72  <<< out of tol
+               (0, 3)                  0.439589      -2.65131        3.0909        1.17  <<< out of tol
+               (0, 5)                   1.07832      -1.62613       2.70445        1.66  <<< out of tol
+```
+
 怎么读：
 
 - 行序**最差排前**，第一个发散的层就在最上面；`status` 列给 PASS/FAIL。
@@ -109,6 +122,7 @@ tensordiff --list-only <dump>              # 只打印一个 dump 的内容
 | `--report PATH` | 无 | 额外写一份 markdown 报告 |
 | `--strict` | 关 | 单侧独有的 key 也算失败 |
 | `--verbose` | 关 | 显示每个张量最差发散元素的坐标和取值 |
+| `--elements N` | `0` | 每个 FAIL 张量下打印**逐元素对照表**（a / b / \|a-b\| / rel_err，最差 N 个），超出逐元素容差的行标 `<<<`（终端下红色高亮） |
 | `--list-only` | 关 | 只打印 dump 内容（键、shape、dtype）后退出 |
 
 ## Python API
@@ -162,6 +176,21 @@ for name, row in rows.items():
 对比单个张量对（都在 CPU 上，float64 精度计算）。shape 不一致 → `SHAPE`
 状态；出现 NaN/Inf → `NAN` 状态，均直接判失败并带说明。
 
+#### `element_diffs(a, b, tol=None, n=10) -> list[ElemDiff]`
+
+逐元素对比两个**同 shape** 张量，按 `|a-b|` 从大到小返回最多 `n` 条，
+即 `--elements` 的等价物。shape 不一致抛 `ValueError`。
+
+每个 `ElemDiff` 包含：`pos`（元素坐标）、`a` / `b`（两侧取值）、`abs_diff`、
+`rel_diff`（`= |a-b| / max(|b|, rel_eps)`）、`out_of_tol`（是否超出
+`atol + rtol*|b|` 容差，或含 NaN/Inf）。
+
+```python
+for e in element_diffs(a["layer3/q"], b["layer3/q"], n=20):
+    if e.out_of_tol:
+        print(e.pos, e.a, e.b, e.abs_diff)
+```
+
 #### `align_dumps(a, b, pattern=None) -> (common, only_a, only_b)`
 
 两边 key 对不上时用它：返回共同 key、仅 A 有、仅 B 有三个列表（按
@@ -199,7 +228,7 @@ natural_key 排序）。常配合 `--strict` 排查"某侧少 dump 了一个点"
 | `pass_ratio` | 满足逐元素容差的占比 |
 | `snr_dB` | 信噪比 `20·log10(‖b‖/‖a-b‖)`，完全一致时为 `inf` |
 | `bitexact` | 是否逐位一致（`torch.equal`） |
-| `worst` | `show_worst=True` 时的最差元素 `[(坐标, a值, b值), ...]` |
+| `worst` | `show_worst=True` 时的最差元素列表（`ElemDiff`，见 `element_diffs`） |
 
 ### 判定规则
 

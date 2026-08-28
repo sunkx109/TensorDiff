@@ -32,6 +32,18 @@ STATUS_PASS = "PASS"
 STATUS_FAIL = "FAIL"
 
 
+@dataclass(frozen=True)
+class ElemDiff:
+    """One element of a tensor pair: values from both sides and the gap."""
+
+    pos: tuple[int, ...]
+    a: float
+    b: float
+    abs_diff: float
+    rel_diff: float
+    out_of_tol: bool
+
+
 @dataclass
 class Tolerance:
     """Pass/fail thresholds; mirrors the tensordiff CLI flags."""
@@ -60,10 +72,8 @@ class Row:
     snr_db: float = math.nan
     pass_ratio: float = math.nan
     bitexact: bool = False
-    # Worst diverging elements, [(index_tuple, a, b), ...]; show_worst only.
-    worst: list[tuple[tuple[int, ...], float, float]] = field(
-        default_factory=list
-    )
+    # Worst diverging elements (show_worst / element_diffs only).
+    worst: list[ElemDiff] = field(default_factory=list)
 
     @property
     def sort_key(self) -> tuple:
@@ -152,6 +162,49 @@ def _unravel(indices: torch.Tensor, shape: tuple[int, ...]) -> tuple[torch.Tenso
     return tuple(out)
 
 
+def element_diffs(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    tol: Tolerance | None = None,
+    n: int = 10,
+) -> list[ElemDiff]:
+    """Compare two same-shape tensors element by element, worst first.
+
+    Returns up to ``n`` :class:`ElemDiff` entries ordered by descending
+    ``|a - b|``. ``rel_diff`` is ``|a - b| / max(|b|, rel_eps)``;
+    ``out_of_tol`` marks elements violating the element-wise tolerance
+    ``|a - b| <= atol + rtol*|b|`` — or carrying non-finite values.
+    """
+    tol = tol or Tolerance()
+    a = _to_cpu_tensor(a)
+    b = _to_cpu_tensor(b)
+    if a.shape != b.shape:
+        raise ValueError(f"shape mismatch: {list(a.shape)} vs {list(b.shape)}")
+    if a.numel() == 0:
+        return []
+    a64 = a.to(torch.float64).ravel()
+    b64 = b.to(torch.float64).ravel()
+    absd = (a64 - b64).abs()
+    absb = b64.abs()
+    _, idx = torch.topk(absd, min(n, absd.numel()))
+    pos = _unravel(idx, a.shape)
+    per_dim = [p.tolist() for p in pos]  # 0-d tensors give no dims: ()
+    out = []
+    for j, ii in enumerate(idx.tolist()):
+        av, bv = float(a64[ii]), float(b64[ii])
+        d = float(absd[ii])
+        out.append(ElemDiff(
+            pos=tuple(dim[j] for dim in per_dim),
+            a=av,
+            b=bv,
+            abs_diff=d,
+            rel_diff=d / max(float(absb[ii]), tol.rel_eps),
+            out_of_tol=not (math.isfinite(d)
+                            and d <= tol.atol + tol.rtol * float(absb[ii])),
+        ))
+    return out
+
+
 def compare_tensor(
     name: str,
     a: torch.Tensor,
@@ -225,13 +278,7 @@ def compare_tensor(
         row.status = STATUS_PASS
 
     if show_worst and not row.bitexact and absd.numel():
-        k = min(_WORST_SHOWN, absd.numel())
-        _, idx = torch.topk(absd, k)
-        pos = _unravel(idx, a.shape)
-        row.worst = [
-            (tuple(int(i) for i in p), float(a64[ii]), float(b64[ii]))
-            for ii, p in zip(idx.tolist(), zip(*pos))
-        ]
+        row.worst = element_diffs(a, b, tol, _WORST_SHOWN)
     return row
 
 
