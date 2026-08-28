@@ -1,118 +1,100 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tensor dumper for cross-backend precision debugging.
+"""Save tensors from model code so two backends can be compared later.
 
-Activation is controlled by ``TENSORDIFF_DUMP_DIR``: when unset, every call
-is a no-op so dump hooks can stay in model code at near-zero cost. Install
-this package on every backend being compared (e.g. NVIDIA GPU and an
-in-house chip) so all sides emit the same dump format.
+Usage::
 
-Env vars:
-    TENSORDIFF_DUMP_DIR: output directory. Empty/unset disables dumping.
-    TENSORDIFF_DUMP_FORMAT: "pt" (default) or "npz" for numpy-only runtimes.
-    TENSORDIFF_DUMP_DTYPE: optional cast before saving, e.g. "float32"
-        (needed for npz, which cannot hold bfloat16).
+    from tensordiff import dump
 
-Usage inside model code::
+    dump(hidden_states, "/data/dumps_gpu/attn_in.pt")             # single tensor
+    dump({"q": q, "k": k, "v": v}, "/data/dumps_gpu/attn_io.pt")  # a batch
 
-    from tensordiff import dump_tensor, flush_dump
+Install this package on every backend being compared (e.g. NVIDIA GPU and an
+in-house chip) and dump the same op args to matching paths; then compare the
+two sides with the ``tensordiff`` CLI or :func:`tensordiff.compare`.
+Repeated dumps to one path are numbered, not overwritten (``attn.pt``,
+``attn.0001.pt``, ...), so a long-running inference keeps every step.
 
-    def forward(self, hidden_states, ...):
-        ...
-        dump_tensor(f"layer.{self.layer_idx}.attn_out", attn_out, step=step)
-
-Dumps land in ``<TENSORDIFF_DUMP_DIR>/step{N:04d}.pt``, one file per forward
-step holding a ``{name: tensor}`` dict. A step switch or an explicit
-``flush_dump()`` writes the file.
+Every tensor is detached and synchronously copied to the host (CPU) before
+saving, so source tensors may live on any device (CUDA, a custom
+accelerator, ...) and are safe to reuse or free right after the call. This
+copy is the dump's only synchronization point: in an async pipeline it
+captures whatever the device has already computed at call time.
 """
 
 from __future__ import annotations
 
-import logging
-import os
+import numbers
+import threading
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
 
-logger = logging.getLogger(__name__)
-
-_DUMP_DIR_ENV = "TENSORDIFF_DUMP_DIR"
-_FORMAT_ENV = "TENSORDIFF_DUMP_FORMAT"
-_DTYPE_ENV = "TENSORDIFF_DUMP_DTYPE"
-
-# {step: {name: cpu tensor}}
-_buffers: dict[int, dict[str, torch.Tensor]] = {}
-_last_step: int | None = None
-_warned_names: set[str] = set()
+_counts: dict[tuple[str, str], int] = {}
+_counts_lock = threading.Lock()
 
 
-def dump_tensor(name: str, tensor: torch.Tensor, step: int = 0) -> None:
-    """Record `tensor` under `name` for the given forward `step`.
+def _target(path: Path, tag: str | None) -> Path:
+    """Pick a file name that is not taken yet: ``path``, then
+    ``path.0001.ext``, ``path.0002.ext``, ...
 
-    No-op unless ``TENSORDIFF_DUMP_DIR`` is set. Passing a non-tensor logs a
-    one-time warning and is ignored.
+    The in-process count per name short-circuits the common first-dump
+    case; the existence checks also step over files left by earlier
+    processes, so nothing on disk is ever overwritten.
     """
-    dump_dir = os.environ.get(_DUMP_DIR_ENV, "")
-    if not dump_dir:
-        return
-
-    if not isinstance(tensor, torch.Tensor):
-        if name not in _warned_names:
-            _warned_names.add(name)
-            logger.warning(
-                "dump_tensor(%s) got %s, expected torch.Tensor; skipped",
-                name,
-                type(tensor).__name__,
-            )
-        return
-
-    global _last_step
-    if _last_step is not None and step != _last_step:
-        # A new forward started: write out everything from the previous one.
-        flush_dump()
-    _last_step = step
-
-    if name in _buffers.get(step, {}) and name not in _warned_names:
-        _warned_names.add(name)
-        logger.warning("dump_tensor(%s) dumped twice in step %d", name, step)
-
-    t = tensor.detach()
-    if t.device.type != "cpu":
-        t = t.to("cpu")
-    dtype_name = os.environ.get(_DTYPE_ENV, "")
-    if dtype_name:
-        t = t.to(getattr(torch, dtype_name))
-    _buffers.setdefault(step, {})[name] = t
+    stem, suffix = path.stem, path.suffix
+    if tag:
+        stem = f"{stem}.{tag}"
+    with _counts_lock:
+        key = str(path.parent), stem
+        n = _counts.get(key, 0)
+        _counts[key] = n + 1
+    plain = path.with_name(f"{stem}{suffix}")
+    if n == 0 and not plain.exists():
+        return plain
+    m = max(n, 1)
+    while path.with_name(f"{stem}.{m:04d}{suffix}").exists():
+        m += 1
+    return path.with_name(f"{stem}.{m:04d}{suffix}")
 
 
-def flush_dump() -> list[Path]:
-    """Write all buffered steps to disk and clear the buffer."""
-    dump_dir = os.environ.get(_DUMP_DIR_ENV, "")
-    if not dump_dir or not _buffers:
-        return []
+def dump(
+    data: torch.Tensor | Mapping[str, torch.Tensor],
+    path: str | Path,
+    *,
+    tag: str | None = None,
+) -> Path:
+    """Save a tensor or a ``{name: tensor}`` dict to a ``.pt`` file.
 
-    out_dir = Path(dump_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    use_npz = os.environ.get(_FORMAT_ENV, "pt").lower() == "npz"
+    Tensors are detached and copied to CPU first. Plain int/float/bool
+    scalars (common in op args) are kept as 0-d tensors; anything else
+    raises TypeError. Returns the path written.
 
-    paths = []
-    for step in sorted(_buffers):
-        tensors = _buffers[step]
-        if use_npz:
-            import numpy as np
-
-            path = out_dir / f"step{step:04d}.npz"
-            arrays = {}
-            for k, v in tensors.items():
-                if v.dtype == torch.bfloat16:
-                    # numpy has no bfloat16; fp32 holds bf16 values exactly.
-                    v = v.to(torch.float32)
-                arrays[k] = v.numpy()
-            np.savez(path, **arrays)
+    Dumping repeatedly — a long-running inference serving many requests
+    — never overwrites: the first write to a path keeps the name as
+    given, later ones number it (``attn.pt``, ``attn.0001.pt``, ...).
+    Call order is the same on both backends, so ``.0001`` pairs with
+    ``.0001``. Pass ``tag`` to choose the discriminator yourself, e.g.
+    ``dump(t, ".../attn.pt", tag=f"req{request_id}")`` ->
+    ``attn.req17.pt``. For many runs, prefer one directory per run
+    (``dumps/run0007/attn.pt``): ``load_dump`` walks directories, so a
+    single ``tensordiff gpu/ chip/`` call then compares every run.
+    """
+    if not isinstance(data, Mapping):
+        data = {"tensor": data}
+    out = {}
+    for name, value in data.items():
+        if isinstance(value, torch.Tensor):
+            out[name] = value.detach().to("cpu", copy=True)
+        elif isinstance(value, numbers.Real):
+            out[name] = torch.tensor(value)
         else:
-            path = out_dir / f"step{step:04d}.pt"
-            torch.save(tensors, path)
-        paths.append(path)
-        logger.info("Dumped %d tensors to %s", len(tensors), path)
+            raise TypeError(
+                f"{name!r}: expected a tensor or scalar, "
+                f"got {type(value).__name__}"
+            )
 
-    _buffers.clear()
-    return paths
+    path = _target(Path(path), tag)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(out, path)
+    return path

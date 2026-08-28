@@ -1,90 +1,214 @@
 # tensordiff
 
-逐层精度对比工具：在模型代码里埋 dump 钩子，把中间张量落盘，再把两个后端
-（如 N 卡 vs 自研芯片）的 dump 加载出来对比，允许配置误差阈值。
+跨后端精度对比工具：N 卡上把某个 op 的入参/出参 dump 下来，自研芯片上把
+同样的值 dump 下来，一条命令对比误差。结果**最差排前**，直接看最上面几行
+就能定位第一个发散的层。
+
+依赖只有一个 **PyTorch**。dump 时张量会先 **detach 并同步拷回 CPU** 再落盘，
+所以源张量在 GPU / 自定义加速器等任意 device 上都安全，dump 完可以立刻复用
+或释放。
 
 ## 安装
 
+要求 Python ≥ 3.10、PyTorch ≥ 2.0。
+
 ```bash
-uv build                      # 产出 dist/tensordiff-*.whl
-uv pip install dist/tensordiff-*.whl
+pip install dist/tensordiff-*.whl   # 或从源码: pip install .
 ```
 
-需要在**两个后端的环境里都安装**（钩子代码两边必须一致，dump 格式才可比）。
-无网络环境可用 `python -m build --no-isolation`（依赖 setuptools）。
+> **两个后端的环境里都要装**（两边 API 一致，dump 格式才可比）。
 
-## 1. 埋点（两边模型代码相同）
+## Quick Start
+
+三步：**埋点 → 各自跑推理 → 一条命令对比**。
+
+### 第 1 步：两边埋同样的点
 
 ```python
-from tensordiff import dump_tensor, flush_dump
+from tensordiff import dump
 
-class DFlashQwen3DecoderLayer(nn.Module):
-    def forward(self, positions, hidden_states, ...):
-        hidden_states = self.attn(...)
-        dump_tensor(f"layer.{self.layer_idx}.attn_out", hidden_states,
-                    step=forward_step)
-        hidden_states = self.mlp(...)
-        dump_tensor(f"layer.{self.layer_idx}.mlp_out", hidden_states,
-                    step=forward_step)
-        return hidden_states
+def forward(self, q, k, v, scale):
+    out = self.attn(q, k, v, scale)
+    # N 卡上:
+    dump({"q": q, "k": k, "v": v, "scale": scale},
+         f"/data/dumps_gpu/layer{self.layer_idx}.pt")
+    # 芯片上跑同样的模型、同样的输入，dump 到对应路径:
+    # dump({...}, f"/data/dumps_chip/layer{self.layer_idx}.pt")
+    return out
 ```
 
-不设置环境变量时钩子是 no-op，开销接近零，可以常驻代码。
+路径随便你命名（按 op、按 layer、按 step 都行）；目录不存在会自动创建。
 
-启动推理时指定输出目录（每个 forward step 一个文件 `step{N:04d}.pt`）：
-
-```bash
-TENSORDIFF_DUMP_DIR=/data/dumps_gpu python run.py     # N 卡
-TENSORDIFF_DUMP_DIR=/data/dumps_chip python run.py    # 自研芯片
-```
-
-环境变量：
-
-| 变量 | 说明 |
-|---|---|
-| `TENSORDIFF_DUMP_DIR` | 输出目录；不设即关闭 dump |
-| `TENSORDIFF_DUMP_FORMAT` | `pt`（默认）/ `npz`（仅 numpy 的运行时用） |
-| `TENSORDIFF_DUMP_DTYPE` | 落盘前可选转 dtype，如 `float32`（npz 不支持 bfloat16，会自动转） |
-
-`flush_dump()` 显式写盘；step 号变化时上一个 step 会自动落盘。
-
-## 2. 对比
+### 第 2 步：对比
 
 ```bash
-# 整目录对比（目录内多 step 文件会以 "step0000/<name>" 作为 key）
+# 单文件对比
+tensordiff /data/dumps_gpu/layer3.pt /data/dumps_chip/layer3.pt
+
+# 整目录对比（目录内文件以 "文件名/键名" 作为 key，如 layer3/q）
 tensordiff /data/dumps_gpu /data/dumps_chip
-
-# 只比某一步、只看最差的 10 个
-tensordiff gpu/ chip/ --pattern "step0000/*" --top 10 --verbose
-
-# 放宽/收紧阈值（bf16 常用 1e-2；逐层排查时可收紧到 1e-3）
-tensordiff gpu/ chip/ --cos-min 0.999 --rel-max 1e-2 --atol 1e-2 --rtol 1e-2
-
-# 两边命名不一致时做 key 归一化（可重复）
-tensordiff gpu/ chip/ --key-sub 'decoder\.layers\.' 'model.layers.'
-
-# 生成 markdown 报告；--list-only 查看 dump 内容
-tensordiff gpu/ chip/ --report report.md
-tensordiff --list-only /data/dumps_chip
 ```
 
-判定标准（全部满足才 PASS，NaN/Inf 直接 FAIL）：
+### 效果示意
 
-- 余弦相似度 >= `--cos-min`（默认 0.999）
-- 相对 L2 误差 <= `--rel-max`（默认 1e-2）
-- 满足 `|a-b| <= atol + rtol*|b|` 的元素占比 >= `--pass-ratio`（默认 0.99）
+`tensordiff gpu/ chip/ --top 2 --verbose` 的真实输出：
 
-指标都在 float64 下计算。有任何 FAIL 时退出码为 1，方便接脚本；
-`--strict` 时单侧缺失 key 也算失败。表格默认按最差排前，定位第一个发散
-的层直接看最上面几行。
+```text
+tensor       shape                  cos     rel_l2    max_abs    max_rel    pass%   snr_dB  status
+--------------------------------------------------------------------------------------------------
+layer11/ffn  [2, 8]            -0.17114  1.260e+00  3.805e+00  2.067e+01    0.000     -2.0  FAIL
+             -> cos -0.17114 < 0.999; rel_l2 1.260e+00 > 1.000e-02; pass_ratio 0.000000 < 0.99
+                @(0, 7): a=1.68062 b=-2.1248
+                @(1, 3): a=1.33474 b=-1.85475
+                @(0, 3): a=0.439589 b=-2.65131
+                @(0, 5): a=1.07832 b=-1.62613
+                @(1, 0): a=1.27912 b=-1.05565
+layer0/o     [2, 8]             1.00000  0.000e+00  0.000e+00  0.000e+00  100.000      inf  PASS
 
-## 3. Python API
+== compared 3, pass 2, fail 1; only-A 0, only-B 0
+OVERALL: FAIL
+```
+
+怎么读：
+
+- 行序**最差排前**，第一个发散的层就在最上面；`status` 列给 PASS/FAIL。
+- `->` 行说明 FAIL 的具体原因（哪个指标越线）。
+- `--verbose` 时再给最差元素坐标：`@(0, 7): a=... b=...`，a 是 A 侧（参考）、
+  b 是 B 侧（被测）取值。
+- 结尾汇总 compared / pass / fail 和两边单侧独有的 key 数；`OVERALL` 行给
+  总判定，**有 FAIL 时进程退出码为 1**，可直接接 CI 脚本。
+
+
+
+### 典型排查流程
+
+1. 两边埋同样的点，跑同一条输入，dump 到两个目录；
+2. `tensordiff gpu/ chip/ --top 20` —— 看最上面几行是哪一层的哪个算子发散；
+3. `--verbose` 看最差元素坐标和取值，或把阈值收紧到 `1e-3` 看是不是精度
+   余量刚好踩线；
+4. 用 `--pattern` 固定在某层、`--key-sub` 对齐命名，逐步缩小到具体算子。
+
+## CLI 参数
+
+```
+tensordiff <dump_a> <dump_b> [选项]        # dump_a=参考侧(N卡), dump_b=被测侧
+tensordiff --list-only <dump>              # 只打印一个 dump 的内容
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--cos-min` | `0.999` | 余弦相似度下限 |
+| `--rel-max` | `1e-2` | 相对 L2 误差上限 |
+| `--atol` / `--rtol` | `1e-2` / `1e-2` | 逐元素容差 `\|a-b\| <= atol + rtol*\|b\|` |
+| `--pass-ratio` | `0.99` | 满足逐元素容差的占比下限 |
+| `--rel-eps` | `1e-6` | max_rel 分母下限，防除零 |
+| `--pattern` | 无 | fnmatch 过滤，作用于两边 key，如 `"layer3/*"` |
+| `--key-sub REGEX REPL` | 无 | key 归一化（两边同时做），可重复、按顺序应用 |
+| `--top N` | `30` | 终端只显示最差 N 行，`0` = 全部 |
+| `--sort metric\|name` | `metric` | 行序：最差排前 / 按 key 名 |
+| `--report PATH` | 无 | 额外写一份 markdown 报告 |
+| `--strict` | 关 | 单侧独有的 key 也算失败 |
+| `--verbose` | 关 | 显示每个张量最差发散元素的坐标和取值 |
+| `--list-only` | 关 | 只打印 dump 内容（键、shape、dtype）后退出 |
+
+## Python API
+
+全部从顶层导入：`from tensordiff import ...`。
+
+### 埋点
+
+#### `dump(data, path, *, tag=None) -> Path`
+
+把一个张量或 `{名字: 张量}` 字典存成 `.pt` 文件，返回实际写入路径。
+
+- `data`：`torch.Tensor` 或字典。裸张量存成 `{"tensor": t}`；
+  int/float/bool 标量（op 入参常见）存成 0-d 张量；其他类型抛 `TypeError`。
+- 张量先 `detach().to("cpu", copy=True)` 再存——同步拷贝，源张量可立即复用；
+  异步流水线下拿到的是**调用那一刻** device 上已算出的值。
+- 防覆盖自动编号（`layer3.pt` → `layer3.0001.pt` → …），计数按路径独立、
+  线程安全，磁盘上已有的同名文件（含之前进程写的）一律跳过。
+- `tag`：可选区分名，插在扩展名之前：`dump(t, ".../layer3.pt", tag="req17")`
+  → `layer3.req17.pt`。
+
+#### `load_dump(path) -> dict[str, torch.Tensor]`
+
+加载一个 `.pt` 文件或**整个目录树**。
+
+- 目录内每个文件的 key 前缀是其相对路径（去扩展名）：
+  `dumps/layer3.pt` 里的 `"q"` 加载为 `"layer3/q"`。
+- bf16 加载时自动无损扩成 fp32，因此 bf16 dump 和 fp32 dump 可直接互比。
+- 只认 `.pt`/`.pth`；文件不存在抛 `FileNotFoundError`。
+
+### 对比
+
+#### `compare(a, b, tol=None, *, pattern=None, show_worst=False) -> dict[str, Row]`
+
+对比两个 dump，返回 `{key: Row}`（只含两边都有的 key）。
+
+- `a`、`b`：dump 路径（`str`/`Path`，文件或目录）或 `{名字: 张量}` 字典，随意混搭。
+- `tol`：`Tolerance` 阈值，缺省用默认阈值。
+- `pattern`：fnmatch 过滤，如 `pattern="layer3/*"` 只比这一层。
+- `show_worst=True`：每行附带最差发散元素（见 `Row.worst`）。
 
 ```python
-from tensordiff import Tolerance, compare_tensor, load_dump
-
-a = load_dump("/data/dumps_gpu")["step0000/layer.3.mlp_out"]
-b = load_dump("/data/dumps_chip")["step0000/layer.3.mlp_out"]
-row = compare_tensor("layer.3.mlp_out", a, b, Tolerance(rel_max=1e-3))
-print(row.status, row.cos, row.rel_l2, row.note)
+rows = compare("/data/dumps_gpu", "/data/dumps_chip", Tolerance(rel_max=1e-3))
+for name, row in rows.items():
+    if row.status != "PASS":
+        print(name, row.cos, row.rel_l2, row.note)
 ```
+
+#### `compare_tensor(name, a, b, tol=None, show_worst=False) -> Row`
+
+对比单个张量对（都在 CPU 上，float64 精度计算）。shape 不一致 → `SHAPE`
+状态；出现 NaN/Inf → `NAN` 状态，均直接判失败并带说明。
+
+#### `align_dumps(a, b, pattern=None) -> (common, only_a, only_b)`
+
+两边 key 对不上时用它：返回共同 key、仅 A 有、仅 B 有三个列表（按
+natural_key 排序）。常配合 `--strict` 排查"某侧少 dump 了一个点"。
+
+#### `normalize_key(key, subs) -> str` / `natural_key(name) -> list`
+
+- `normalize_key`：对 key 依次应用 `[regex, replacement]` 对，即 `--key-sub`
+  的等价物，用于两边命名不一致时归一（如 `decoder\.layers\.` → `model.layers.`）。
+- `natural_key`：`layer2` 排在 `layer10` 前面的自然排序 key。
+
+### 配置与结果对象
+
+#### `Tolerance(cos_min=0.999, rel_max=1e-2, atol=1e-2, rtol=1e-2, pass_ratio=0.99, rel_eps=1e-6)`
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `cos_min` | `0.999` | 余弦相似度下限 |
+| `rel_max` | `1e-2` | 相对 L2 误差上限 |
+| `atol` / `rtol` | `1e-2` | 逐元素容差 `\|a-b\| <= atol + rtol*\|b\|` |
+| `pass_ratio` | `0.99` | 满足逐元素容差的元素占比下限 |
+| `rel_eps` | `1e-6` | max_rel 的分母下限 |
+
+#### `Row` —— 一个张量对的对比结果
+
+| 字段 | 含义 |
+|---|---|
+| `name` | key 名 |
+| `status` | `PASS` / `FAIL` / `SHAPE`（shape 不一致）/ `NAN`（有 NaN/Inf） |
+| `note` | FAIL 原因（哪些指标越线）；PASS 时为空 |
+| `shape` / `dtype` | A 侧的 shape 与两侧 dtype（`torch.float32\|torch.bfloat16` 形式） |
+| `cos` | 余弦相似度 |
+| `rel_l2` | 相对 L2 误差 `‖a-b‖ / ‖b‖` |
+| `max_abs` / `max_rel` | 最大绝对误差 / 最大相对误差 |
+| `pass_ratio` | 满足逐元素容差的占比 |
+| `snr_dB` | 信噪比 `20·log10(‖b‖/‖a-b‖)`，完全一致时为 `inf` |
+| `bitexact` | 是否逐位一致（`torch.equal`） |
+| `worst` | `show_worst=True` 时的最差元素 `[(坐标, a值, b值), ...]` |
+
+### 判定规则
+
+一个张量 PASS 当且仅当：
+
+1. 两侧都无 NaN/Inf；
+2. `cos >= cos_min`；
+3. `rel_l2 <= rel_max`；
+4. 满足 `|a-b| <= atol + rtol*|b|` 的元素占比 `>= pass_ratio`。
+
+所有指标在 **float64** 下计算。CLI 的退出码：有 FAIL（或 `--strict` 下有单侧
+独有 key）→ `1`，否则 `0`。

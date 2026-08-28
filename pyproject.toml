@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tensordiff"
-version = "0.1.0"
+version = "0.3.0"
 description = "Tensor dumping and cross-backend precision comparison toolkit"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-dependencies = ["torch>=2.0", "numpy>=1.24"]
+dependencies = ["torch>=2.0"]
 
 [project.scripts]
 tensordiff = "tensordiff.cli:main"

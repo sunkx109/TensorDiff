@@ -5,22 +5,23 @@ from tensordiff.compare import (
     Row,
     Tolerance,
     align_dumps,
+    compare,
     compare_tensor,
     load_dump,
     natural_key,
     normalize_key,
 )
-from tensordiff.dump import dump_tensor, flush_dump
+from tensordiff.dump import dump
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "Row",
     "Tolerance",
     "align_dumps",
+    "compare",
     "compare_tensor",
-    "dump_tensor",
-    "flush_dump",
+    "dump",
     "load_dump",
     "natural_key",
     "normalize_key",

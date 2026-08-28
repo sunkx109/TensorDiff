@@ -142,7 +142,8 @@ def main() -> int:
         print(f"{args.dump_a}: {len(tensors)} tensors")
         for k in sorted(tensors, key=natural_key):
             v = tensors[k]
-            print(f"  {k:<60} {str(list(v.shape)):<20} {v.dtype}")
+            dtype = str(v.dtype).replace("torch.", "")
+            print(f"  {k:<60} {str(list(v.shape)):<20} {dtype}")
         return 0
 
     a_all = {normalize_key(k, args.key_sub): v
