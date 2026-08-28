@@ -11,8 +11,9 @@ Usage::
 Install this package on every backend being compared (e.g. NVIDIA GPU and an
 in-house chip) and dump the same op args to matching paths; then compare the
 two sides with the ``tensordiff`` CLI or :func:`tensordiff.compare`.
-Repeated dumps to one path are numbered, not overwritten (``attn.pt``,
-``attn.0001.pt``, ...), so a long-running inference keeps every step.
+Repeated dumps to one path are uniformly numbered, not overwritten
+(``attn.0000.pt``, ``attn.0001.pt``, ...), so a long-running inference
+keeps every step.
 
 Every tensor is detached and synchronously copied to the host (CPU) before
 saving, so source tensors may live on any device (CUDA, a custom
@@ -35,12 +36,11 @@ _counts_lock = threading.Lock()
 
 
 def _target(path: Path, tag: str | None) -> Path:
-    """Pick a file name that is not taken yet: ``path``, then
-    ``path.0001.ext``, ``path.0002.ext``, ...
+    """Pick the next uniformly numbered name: ``stem.0000.ext``,
+    ``stem.0001.ext``, ... — call N always writes number N.
 
-    The in-process count per name short-circuits the common first-dump
-    case; the existence checks also step over files left by earlier
-    processes, so nothing on disk is ever overwritten.
+    Numbers already on disk (left by earlier processes) are skipped, so
+    nothing is ever overwritten.
     """
     stem, suffix = path.stem, path.suffix
     if tag:
@@ -49,10 +49,7 @@ def _target(path: Path, tag: str | None) -> Path:
         key = str(path.parent), stem
         n = _counts.get(key, 0)
         _counts[key] = n + 1
-    plain = path.with_name(f"{stem}{suffix}")
-    if n == 0 and not plain.exists():
-        return plain
-    m = max(n, 1)
+    m = n
     while path.with_name(f"{stem}.{m:04d}{suffix}").exists():
         m += 1
     return path.with_name(f"{stem}.{m:04d}{suffix}")
@@ -71,12 +68,12 @@ def dump(
     raises TypeError. Returns the path written.
 
     Dumping repeatedly — a long-running inference serving many requests
-    — never overwrites: the first write to a path keeps the name as
-    given, later ones number it (``attn.pt``, ``attn.0001.pt``, ...).
+    — never overwrites, and the numbering is uniform: call N to a path
+    writes ``attn.NNNN.pt`` (``attn.0000.pt``, ``attn.0001.pt``, ...).
     Call order is the same on both backends, so ``.0001`` pairs with
     ``.0001``. Pass ``tag`` to choose the discriminator yourself, e.g.
     ``dump(t, ".../attn.pt", tag=f"req{request_id}")`` ->
-    ``attn.req17.pt``. For many runs, prefer one directory per run
+    ``attn.req17.0000.pt``. For many runs, prefer one directory per run
     (``dumps/run0007/attn.pt``): ``load_dump`` walks directories, so a
     single ``tensordiff gpu/ chip/`` call then compares every run.
     """

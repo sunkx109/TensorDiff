@@ -15,7 +15,7 @@ from tensordiff.compare import (
 )
 from tensordiff.dump import dump
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "ElemDiff",

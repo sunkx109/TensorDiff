@@ -139,10 +139,12 @@ tensordiff --list-only <dump>              # 只打印一个 dump 的内容
   int/float/bool 标量（op 入参常见）存成 0-d 张量；其他类型抛 `TypeError`。
 - 张量先 `detach().to("cpu", copy=True)` 再存——同步拷贝，源张量可立即复用；
   异步流水线下拿到的是**调用那一刻** device 上已算出的值。
-- 防覆盖自动编号（`layer3.pt` → `layer3.0001.pt` → …），计数按路径独立、
-  线程安全，磁盘上已有的同名文件（含之前进程写的）一律跳过。
+- **统一编号防覆盖**：第 `i` 次对同一路径的调用固定写 `layer3.0000.pt`、
+  `layer3.0001.pt`、…（编号 = 调用序号，没有裸文件名特例）。计数按路径独立、
+  线程安全；磁盘上已被占用的编号（含之前进程写的）自动顺延跳过。两边调用
+  序号一致，`.0001` 天然配对 `.0001`。
 - `tag`：可选区分名，插在扩展名之前：`dump(t, ".../layer3.pt", tag="req17")`
-  → `layer3.req17.pt`。
+  → `layer3.req17.0000.pt`、`layer3.req17.0001.pt`、…（tag 自成一套计数）。
 
 #### `load_dump(path) -> dict[str, torch.Tensor]`
 
